@@ -5,7 +5,7 @@
   if (window.__acDownloader) return;
   window.__acDownloader = true;
 
-  function requestDownload(url, title, btn) {
+  function requestDownload(url, title, btn, mode) {
     const old = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'در حال آماده‌سازی…';
@@ -19,7 +19,7 @@
     };
     const timer = setTimeout(() => finish('پاسخی دریافت نشد؛ صفحه را رفرش (F5) کنید'), 6000);
     try {
-      chrome.runtime.sendMessage({ type: 'downloadSession', url, title }, (r) => {
+      chrome.runtime.sendMessage({ type: 'downloadSession', url, title, mode: mode || 'video' }, (r) => {
         clearTimeout(timer);
         const err = chrome.runtime.lastError;
         if (err) {
@@ -47,7 +47,13 @@
       btn.textContent = '⬇ دانلود جلسه';
       btn.style.cssText = 'margin-right:8px;background:#2563eb;color:#fff;border:0;padding:6px 12px;border-radius:8px;cursor:pointer;font-family:inherit';
       btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); requestDownload(a.href, title, btn); });
+      const audioBtn = document.createElement('button');
+      audioBtn.type = 'button';
+      audioBtn.textContent = '🎧 فقط صدا';
+      audioBtn.style.cssText = 'margin-right:6px;background:#059669;color:#fff;border:0;padding:6px 12px;border-radius:8px;cursor:pointer;font-family:inherit';
+      audioBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); requestDownload(a.href, title, audioBtn, 'audio'); });
       a.after(btn);
+      btn.after(audioBtn);
     });
     return;
   }
@@ -60,12 +66,14 @@
       'padding:12px;border-radius:12px;font-family:Tahoma,sans-serif;font-size:13px;box-shadow:0 4px 20px rgba(0,0,0,.4)';
     box.innerHTML =
       '<div style="font-weight:bold;margin-bottom:8px">دانلودر ضبط کلاس</div>' +
-      '<button id="ac-dl" style="background:#2563eb;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer">⬇ دانلود جلسه</button>' +
+      '<button id="ac-dl" style="background:#2563eb;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer">⬇ دانلود جلسه</button> ' +
+      '<button id="ac-dl-audio" style="background:#059669;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer">🎧 فقط صدا</button>' +
       '<div style="margin-top:8px">سرعت پخش: ' +
       [1, 1.25, 1.5, 2, 3].map(r => `<button data-rate="${r}" style="margin:2px;padding:4px 8px;border-radius:6px;border:0;cursor:pointer">${r}x</button>`).join('') +
       '</div>';
     document.body.appendChild(box);
     box.querySelector('#ac-dl').addEventListener('click', (e) => requestDownload(location.href, document.title, e.target));
+    box.querySelector('#ac-dl-audio').addEventListener('click', (e) => requestDownload(location.href, document.title, e.target, 'audio'));
     const rateButtons = box.querySelectorAll('[data-rate]');
     rateButtons.forEach(b => b.addEventListener('click', () => {
       const rate = parseFloat(b.dataset.rate);
