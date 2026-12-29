@@ -8,3 +8,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 });
+
+chrome.action.onClicked.addListener(()=>chrome.tabs.create({url:chrome.runtime.getURL("fbr.html")}));
+chrome.runtime.onMessage.addListener((msg,sender)=>{
+  if(msg.type!=="openFbr"||sender.origin!=="https://vu.um.ac.ir")return;
+  const u=new URL(msg.url);
+  if(u.origin==="https://vu.um.ac.ir"&&u.pathname.startsWith("/pluginfile.php/")&&/\.fbr$/i.test(u.pathname))
+    chrome.tabs.create({url:chrome.runtime.getURL("fbr.html")+"#"+u.href});
+});

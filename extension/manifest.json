@@ -25,5 +25,8 @@
   "permissions": [
     "downloads"
   ],
-  "version": "0.5.22"
+  "version": "0.5.29",
+  "action": {
+    "default_title": "تبدیل FBR به MP4"
+  }
 }

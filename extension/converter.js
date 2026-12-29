@@ -29,6 +29,18 @@ function flvStreamTypes(buf) {
   return { hasAudio, hasVideo };
 }
 
+function flvDuration(buf) {
+  let off = 13, maxTs = 0;
+  while (off + 11 <= buf.length) {
+    const size = (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
+    const ts = (buf[off + 4] << 16) | (buf[off + 5] << 8) | buf[off + 6] | (buf[off + 7] << 24);
+    if (off + 11 + size > buf.length) break;
+    if (ts > maxTs) maxTs = ts;
+    off += 11 + size + 4;
+  }
+  return maxTs / 1000;
+}
+
 async function fetchFlv(url) {
   let lastErr = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -175,10 +187,16 @@ async function slideSwfToCanvas(buf) {
 
 function parseIndex(xml) {
   const streamMap = {};
+  const ftStartMap = {};
   for (const m of xml.matchAll(/<Message time="(\d+)"[^>]*>([\s\S]*?)<\/Message>/g)) {
     const t = parseInt(m[1], 10) / 1000;
     for (const sm of m[2].matchAll(/<streamName>(?:<!\[CDATA\[)?\/?([^\]<\s]+)(?:\]\]>)?<\/streamName>/g)) {
       if (!(sm[1] in streamMap)) streamMap[sm[1]] = t;
+    }
+    // هر فایل FtContent ساعت خودش را دارد و از لحظهٔ شروع خودش در جلسه زمان می‌شمارد؛
+    // اولین پیام فهرست که نام فایل را می‌آورد، شروع آن فایل در خط زمانی جلسه است.
+    for (const fm of m[2].matchAll(/<fileName>(?:<!\[CDATA\[)?(FtContent\d+)(?:\]\]>)?<\/fileName>/g)) {
+      if (!(fm[1] in ftStartMap)) ftStartMap[fm[1]] = t;
     }
   }
   const allStreams = Object.keys(streamMap);
@@ -202,6 +220,10 @@ function parseIndex(xml) {
   for (const m of xml.matchAll(/<ctID><!\[CDATA\[(-?\d+)\]\]><\/ctID>[\s\S]{0,1200}?\/_a7\/([A-Za-z0-9_-]+)\//g)) {
     if (!(m[1] in ctPresMap)) ctPresMap[m[1]] = m[2];
   }
+  const ctPdfMap = {};
+  for (const m of xml.matchAll(/<ctID><!\[CDATA\[(-?\d+)\]\]><\/ctID>[\s\S]{0,1500}?<downloadUrl>(?:<!\[CDATA\[)?([^\]<]*\.pdf[^\]<]*)(?:\]\]>)?<\/downloadUrl>/gi)) {
+    if (!(m[1] in ctPdfMap)) ctPdfMap[m[1]] = m[2].replace(/&amp;/g, '&');
+  }
   const ftMatches = [...xml.matchAll(/<fileName><!\[CDATA\[(FtContent\d+)\]\]>/g)].map(m => m[1]);
   const ftNames = ftMatches.length ? [...new Set(ftMatches)] : ['FtContent1'];
   return {
@@ -211,7 +233,7 @@ function parseIndex(xml) {
     presIds: [...new Set([...xml.matchAll(/\/_a7\/([A-Za-z0-9_-]+)\//g)].map(m => m[1]))],
     duration: maxTime > 0 ? maxTime : maxMetaDuration,
     pdfUrl: pdfUrls[pdfUrls.length - 1] || null,
-    ftNames, ctMap, ctPresMap
+    ftNames, ftStartMap, ctMap, ctPresMap, ctPdfMap
   };
 }
 
@@ -248,7 +270,7 @@ function buildAudioFilter(audios, videoInputCount) {
     const indexRes = await fetch(base + 'output/indexstream.xml', { credentials: 'include' });
     if (!indexRes.ok) throw new Error('خطا در دریافت فهرست جلسه (کد ' + indexRes.status + ' — مطمئن شوید وارد حساب کاربری شده‌اید)');
     const xml = await indexRes.text();
-    const { allStreams, streamMap, presId, presIds, duration, pdfUrl, ftNames, ctMap, ctPresMap } = parseIndex(xml);
+    const { allStreams, streamMap, presId, presIds, duration, pdfUrl, ftNames, ftStartMap, ctMap, ctPresMap, ctPdfMap } = parseIndex(xml);
     if (!allStreams.length) throw new Error('هیچ استریمی در جلسه پیدا نشد');
     log('مدت جلسه: ' + Math.round(duration / 60) + ' دقیقه');
 
@@ -261,9 +283,18 @@ function buildAudioFilter(audios, videoInputCount) {
     for (const st of audioCandidates) {
       const data = await fetchFlv(base + 'output/' + st + '.flv');
       if (data && data.length > 1000 && flvStreamTypes(data).hasAudio) {
-        audios.push({ name: st, start: streamMap[st] || 0, data });
+        audios.push({ name: st, start: streamMap[st] || 0, dur: flvDuration(data), data });
       }
     }
+    audios.sort((a, b) => a.start - b.start);
+    const keptAudios = [];
+    for (const a of audios) {
+      if (duration > 0 && a.start > duration + 60) continue;
+      const dup = keptAudios.some(k => Math.abs(k.start - a.start) < 2 && Math.abs(k.dur - a.dur) < 2);
+      if (!dup) keptAudios.push(a);
+    }
+    if (keptAudios.length !== audios.length) log('بخش‌های صوتی تکراری/خارج از جلسه حذف شد: ' + (audios.length - keptAudios.length));
+    audios.length = 0; audios.push(...keptAudios);
     log('صدا: ' + audios.length + ' بخش، ' + (audios.reduce((a, b) => a + b.data.length, 0) / 1048576).toFixed(1) + ' مگابایت');
 
     if (audioOnly) {
@@ -272,7 +303,7 @@ function buildAudioFilter(audios, videoInputCount) {
       const { ffmpeg, exec } = await createFfmpeg();
       for (let i = 0; i < audios.length; i++) await ffmpeg.writeFile('audio' + i + '.flv', audios[i].data);
       const { aInputs, aFilter } = buildAudioFilter(audios, 0);
-      await exec([...aInputs, '-filter_complex', aFilter, '-map', '[aout]', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', 'out.m4a']);
+      await exec([...aInputs, '-filter_complex', aFilter, '-map', '[aout]', ...(duration > 0 ? ['-t', String(Math.ceil(duration))] : []), '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', 'out.m4a']);
       const out = await ffmpeg.readFile('out.m4a');
       const blob = new Blob([out], { type: 'audio/mp4' });
       saveBlob(blob, '.m4a');
@@ -340,6 +371,23 @@ function buildAudioFilter(audios, videoInputCount) {
         const ft = await fetchFlv(base + 'output/' + ftName + '.flv');
         if (!ft) continue;
         const parsed = parseFtContent(ft);
+        // اگر فایل رویداد وسط جلسه شروع شده باشد، زمان‌هایش نسبت به شروع خودش است
+        // و باید به خط زمانی جلسه منتقل شود؛ وگرنه تغییر اسلاید/محتوا زودتر از صدا می‌افتد.
+        const ftOffset = (ftStartMap && ftStartMap[ftName]) || 0;
+        const ftMaxT = Math.max(0,
+          ...(parsed.slideChanges || []).map(c => c.t),
+          ...(parsed.contentChanges || []).map(c => c.t),
+          ...(parsed.wbPageChanges || []).map(c => c.t),
+          ...(parsed.shapes || []).map(s => s.t));
+        if (ftOffset > 5 && ftMaxT + ftOffset <= duration + 30) {
+          for (const c of parsed.slideChanges) c.t += ftOffset;
+          for (const c of parsed.contentChanges || []) c.t += ftOffset;
+          for (const c of parsed.wbPageChanges || []) c.t += ftOffset;
+          for (const s of parsed.shapes) s.t += ftOffset;
+          log('جابه‌جایی زمانی ' + ftName + ': +' + Math.round(ftOffset) + ' ثانیه (شروع فایل رویداد در جلسه)');
+        } else if (ftOffset > 5) {
+          log('شروع ' + ftName + ' در فهرست جلسه ' + Math.round(ftOffset) + ' ثانیه است ولی جابه‌جایی اعمال نشد (رویدادها از مدت جلسه جلو می‌زنند)');
+        }
         slideChanges.push(...parsed.slideChanges);
         shapes.push(...parsed.shapes);
         if (parsed.pdfUrl) ftPdfUrl = parsed.pdfUrl;
@@ -350,10 +398,23 @@ function buildAudioFilter(audios, videoInputCount) {
         }
       } catch (e) { log('تخته (' + ftName + ') خوانده نشد: ' + e.message); }
     }
+    slideChanges.sort((a, b) => a.t - b.t);
+    contentChanges.sort((a, b) => a.t - b.t);
+    wbPageChanges.sort((a, b) => a.t - b.t);
+    shapes.sort((a, b) => a.t - b.t);
     const effectivePdfUrl = pdfUrl || ftPdfUrl;
     log('اطلاعات اسلاید: presId=' + (presId || 'ندارد') + ' | pdfUrl=' + (effectivePdfUrl || 'ندارد'));
     log('تشخیص فایل‌های ارائه: ' + (presIds || []).join('، ') + ' | نوع محتواها: ' + JSON.stringify(ctMap) +
       ' | نگاشت محتوا به فایل: ' + JSON.stringify(ctPresMap) + ' | تغییر محتوای فعال: ' + contentChanges.map(c => Math.round(c.t) + 'ث←' + c.ctID).join('، '));
+
+    const screens = [];
+    for (const st of screenStreams) {
+      const data = await fetchFlv(base + 'output/' + st + '.flv');
+      if (data && data.length > 1000 && flvStreamTypes(data).hasVideo) {
+        screens.push({ name: st, start: streamMap[st] || 0, dur: flvDuration(data), data });
+      }
+    }
+    if (screens.length) log('اشتراک صفحه: ' + screens.length + ' بخش، شروع‌ها: ' + screens.map(s => Math.round(s.start)).join('، '));
 
     // دریافت اسلایدها (PDF یا SWF)
     const slides = [];
@@ -407,6 +468,40 @@ function buildAudioFilter(audios, videoInputCount) {
         slideSource = 'pdf';
         log('PDF خوانده شد: ' + slides.length + ' صفحه');
       } catch (e) { log('PDF خوانده نشد: ' + e.message); }
+    }
+
+    const pdfDecks = {};
+    for (const [ct, url] of Object.entries(ctPdfMap || {})) {
+      if (url === effectivePdfUrl) { pdfDecks[ct] = slides; continue; }
+      try {
+        const direct2 = decodeURIComponent((url.match(/download-url=([^&]+)/) || [])[1] || url);
+        const sm = url.match(/download-url=\/_a7\/([^/]+)\/source\/?&name=([^&]+)/);
+        const cands = [];
+        if (sm) cands.push('/' + sm[1] + '/source/' + sm[2] + '?download=true');
+        cands.push(direct2, url);
+        let data2 = null;
+        for (const cand of [...new Set(cands.filter(Boolean))]) {
+          try {
+            const r = await fetch(new URL(cand, base), { credentials: 'include' });
+            if (!r.ok) continue;
+            const buf = await r.arrayBuffer();
+            if (new TextDecoder().decode(buf.slice(0, 4)) === '%PDF') { data2 = buf; break; }
+          } catch (_) {}
+        }
+        if (!data2) continue;
+        const pdf2 = await window.pdfjsLib.getDocument({ data: data2 }).promise;
+        const deck2 = [];
+        for (let i = 1; i <= pdf2.numPages; i++) {
+          const page = await pdf2.getPage(i);
+          const vp1 = page.getViewport({ scale: 1 });
+          const vp = page.getViewport({ scale: 1280 / (vp1.width || 1280) });
+          const c = document.createElement('canvas');
+          c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+          await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+          deck2.push(c);
+        }
+        if (deck2.length) { pdfDecks[ct] = deck2; log('PDF محتوای ' + ct + ': ' + deck2.length + ' صفحه'); }
+      } catch (e) { log('PDF محتوای ' + ct + ' خوانده نشد: ' + e.message); }
     }
 
     const deckSlides = {};
@@ -471,7 +566,7 @@ function buildAudioFilter(audios, videoInputCount) {
     log('رویدادهای تخته: ' + shapes.length + ' خط، تغییر اسلاید: ' + slideChanges.length);
     log('تشخیص هم‌زمانی: شروع بخش‌های صدا (ثانیه): ' + audios.map(a => a.start.toFixed(1)).join('، ') +
       ' | اولین تغییر اسلاید: ' + (slideChanges.length ? slideChanges[0].t.toFixed(1) : 'ندارد') +
-      ' | شروع FtContent: ' + ftNames.map(n => n + '=' + (streamMap[n] != null ? streamMap[n].toFixed(1) : '?')).join('، '));
+      ' | شروع FtContent: ' + ftNames.map(n => n + '=' + (ftStartMap && ftStartMap[n] != null ? ftStartMap[n].toFixed(1) : '?')).join('، '));
 
     // تعیین مبنای اندیس اسلاید (0-based یا 1-based)
     // slideIndex در رویدادها برابر شماره فایل اسلاید است (slideIndex=1 یعنی slide1.swf)
@@ -494,7 +589,9 @@ function buildAudioFilter(audios, videoInputCount) {
 
     // کوانتیزه‌کردن زمان قلم تخته به گام‌های 0.5 ثانیه برای جلوگیری از افت فریم و مصرف بیش‌ازحد حافظه
     const quantizedShapeTimes = shapes.map(s => Math.round(s.t * 2) / 2);
-    const rawBounds = [...new Set([0, ...slideChanges.map(c => c.t), ...contentChanges.map(c => c.t), ...wbPageChanges.map(c => c.t), ...quantizedShapeTimes, total])]
+    const screenBounds = [];
+    for (const s of screens) { for (let t = s.start; t < s.start + s.dur; t += 2) screenBounds.push(Math.round(t * 2) / 2); screenBounds.push(s.start + s.dur); }
+    const rawBounds = [...new Set([0, ...slideChanges.map(c => c.t), ...contentChanges.map(c => c.t), ...wbPageChanges.map(c => c.t), ...quantizedShapeTimes, ...screenBounds, total])]
       .filter(t => t >= 0 && t <= total)
       .sort((a, b) => a - b);
 
@@ -513,7 +610,9 @@ function buildAudioFilter(audios, videoInputCount) {
       let ct = null, wbPage = 0;
       for (const c of contentChanges) if (c.t <= t + 0.001) ct = c.ctID;
       for (const c of wbPageChanges) if (c.t <= t + 0.001) wbPage = c.page;
-      segs.push({ t, dur, idx, ct, wbPage, isWb: ctMap && ctMap[ct] === 'wb' });
+      const scr = screens.find(s => t >= s.start - 0.5 && t < s.start + s.dur);
+      const isScreen = !!scr && !(ctMap && (ctMap[ct] === 'wb' || ctMap[ct] === 'document'));
+      segs.push({ t, dur, idx, ct, wbPage, isWb: ctMap && ctMap[ct] === 'wb', isScreen, screen: scr });
     }
     if (!segs.length) segs.push({ t: 0, dur: total, idx: slideChanges[0].index });
 
@@ -524,7 +623,7 @@ function buildAudioFilter(audios, videoInputCount) {
 
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i];
-      const deck = (ctPresMap && deckSlides[ctPresMap[seg.ct]]) || slides;
+      const deck = pdfDecks[seg.ct] || (ctPresMap && deckSlides[ctPresMap[seg.ct]]) || slides;
       const slideArrIdx = Math.max(0, Math.min(deck.length - 1, seg.idx - indexBase));
       const latest = {};
       for (const sh of shapes) {
@@ -532,7 +631,7 @@ function buildAudioFilter(audios, videoInputCount) {
         if (match && sh.t <= seg.t + 0.05) latest[sh.ctID + ':' + sh.page + ':' + sh.id] = sh;
       }
       const shapeKeys = Object.values(latest).map(sh => sh.id + '@' + sh.t).join(',');
-      const frameKey = (seg.isWb ? 'wb' + seg.ct + ':' + seg.wbPage : (ctPresMap && ctPresMap[seg.ct] || 'main') + ':' + slideArrIdx) + '|' + shapeKeys;
+      const frameKey = (seg.isScreen ? 'scr' + seg.screen.name + ':' + Math.round(seg.t) : seg.isWb ? 'wb' + seg.ct + ':' + seg.wbPage : 'ct' + seg.ct + ':' + (ctPresMap && ctPresMap[seg.ct] || 'main') + ':' + slideArrIdx) + '|' + shapeKeys;
 
       let frameName;
       if (frameKey === lastFrameKey && lastFrameName) {
@@ -541,7 +640,15 @@ function buildAudioFilter(audios, videoInputCount) {
         const canvas = document.createElement('canvas'); canvas.width = 1280; canvas.height = 720;
         const ctx = canvas.getContext('2d');
         ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 1280, 720);
-        const img = seg.isWb ? null : deck[slideArrIdx];
+        let img = seg.isWb ? null : deck[slideArrIdx];
+        if (seg.isScreen) {
+          try {
+            await ffmpeg.writeFile('screen-cur.flv', seg.screen.data);
+            await exec(['-ss', String(Math.max(0, seg.t - seg.screen.start)), '-i', 'screen-cur.flv', '-frames:v', '1', '-update', '1', '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2', 'screen-frame.png']);
+            const pngData = await ffmpeg.readFile('screen-frame.png');
+            img = await createImageBitmap(new Blob([pngData], { type: 'image/png' }));
+          } catch (e) { log('قاب اشتراک صفحه در ثانیه ' + Math.round(seg.t) + ' گرفته نشد'); }
+        }
         if (img) {
           const scale = Math.min(1280 / img.width, 720 / img.height);
           const dw = img.width * scale, dh = img.height * scale;
@@ -585,6 +692,7 @@ function buildAudioFilter(audios, videoInputCount) {
       ...(hasAudioOut ? ['-map', '[aout]', '-c:a', 'aac', '-b:a', '96k'] : ['-an']),
       '-c:v', 'libx264', '-preset', 'veryfast',
       '-g', '10', '-keyint_min', '10', '-video_track_timescale', '1000',
+      ...(duration > 0 ? ['-t', String(Math.ceil(duration))] : []),
       '-movflags', '+faststart', 'out.mp4'
     ];
     await exec(args);

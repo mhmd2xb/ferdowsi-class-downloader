@@ -87,3 +87,19 @@
     }));
   }
 })();
+
+if(location.hostname==="vu.um.ac.ir"){
+  const attachFbr=()=>{
+    for(const a of document.querySelectorAll('a[href*="pluginfile.php/"]:not([data-fbr-link])')){
+      a.dataset.fbrLink="1";
+      const u=new URL(a.href);
+      if(u.origin!==location.origin||!u.pathname.toLowerCase().endsWith(".fbr"))continue;
+      const button=document.createElement("button");
+      button.type="button";button.textContent="تبدیل به MP4";
+      button.style.cssText="margin:4px 10px;padding:4px 12px;background:#146b58;color:white;border:0;border-radius:7px;cursor:pointer;font:inherit";
+      button.onclick=e=>{e.stopPropagation();chrome.runtime.sendMessage({type:"openFbr",url:u.href})};
+      a.after(button);
+    }
+  };
+  attachFbr();new MutationObserver(attachFbr).observe(document.body,{subtree:true,childList:true});
+}

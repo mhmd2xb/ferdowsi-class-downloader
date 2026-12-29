@@ -1,0 +1,18 @@
+<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>تبدیل FBR به MP4</title>
+<style>
+*{box-sizing:border-box}body{background:#0c1120;color:#eff3ff;font:16px/2 Tahoma,sans-serif;margin:0;padding:6vw}main{max-width:660px;margin:auto;background:#151e32;padding:36px;border:1px solid #354059;border-radius:24px}small{color:#91e6d2}p{color:#bfc9dc}input[type=file]{display:block;padding:20px;width:100%;border:1px dashed #647897;border-radius:12px;margin:20px 0}button,a,::file-selector-button{font:inherit;padding:6px 20px;border:0;border-radius:10px;background:#92e5d2;color:#102836;cursor:pointer;text-decoration:none}button:disabled{opacity:.5}#cancel{background:#f6d2d2}progress{width:100%;accent-color:#79d6c0}#status{overflow-wrap:anywhere}a{background:#cbbeff}h1{font-size:25px;margin:.3em 0}
+#session:not(:empty){display:block;background:#0c1120;padding:.5em 1em;margin:1rem 0;border-radius:.5em;overflow-wrap:anywhere}
+.hint{font-size:13px;color:#a9b8d2;margin-top:2em}
+[hidden]{display:none!important}
+button:focus-visible,a:focus-visible{outline:2px solid white;outline-offset:4px}
+@media(max-width:540px){main{padding:18px}body{padding:12px}}
+</style><main>
+<small>دانلودر کلاس‌های فردوسی · ۰٫۵٫۱۳</small><h1>تبدیل ضبط FlashBack به MP4</h1>
+<p id="guide">فایل ضبط‌شده را از دستگاه انتخاب کن، سپس «شروع تبدیل» را بزن.</p>
+<bdi id="session"></bdi>
+<input id="file" type="file" accept=".fbr" aria-label="انتخاب فایل FBR">
+<label><input type="checkbox" id="preview"> فقط ۱۰ ثانیهٔ اول</label>
+<p><button id="convert" disabled>شروع تبدیل</button> <button id="cancel" hidden>توقف</button></p>
+<progress id="bar" value="0" max="100"></progress><p id="status" role="status">منتظر انتخاب فایل</p>
+<a id="download" hidden>ذخیرهٔ MP4</a><p class="hint">تا پایان تبدیل این برگه را باز بگذار. پردازش روی دستگاه خودت انجام می‌شود. حتی برای نمونهٔ کوتاه، فایل جلسه کامل دریافت می‌شود.</p>
+</main><script src="lib/ffmpeg.js"></script><script src="lib/pako_inflate.min.js"></script><script src="fbr.js"></script></html>
