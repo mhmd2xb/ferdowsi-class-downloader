@@ -1,3 +1,4 @@
+document.getElementById('ver') && (document.getElementById('ver').textContent = chrome.runtime.getManifest().version);
 "use strict";
 const $=s=>document.querySelector(s), view=a=>new DataView(a.buffer,a.byteOffset,a.length);
 const u32=(a,p)=>view(a).getUint32(p,true), u64=(a,p)=>Number(view(a).getBigUint64(p,true));

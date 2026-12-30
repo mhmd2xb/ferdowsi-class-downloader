@@ -22,11 +22,19 @@
   ],
   "manifest_version": 3,
   "name": "دانلودر کلاس‌های ضبط‌شده فردوسی",
-  "permissions": [
-    "downloads"
-  ],
-  "version": "0.5.29",
+  "version": "0.5.56",
   "action": {
-    "default_title": "تبدیل FBR به MP4"
+    "default_title": "تبدیل FBR به MP4",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "minimum_chrome_version": "110",
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
   }
 }

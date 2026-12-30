@@ -1,11 +1,18 @@
 const params = new URLSearchParams(location.search);
 const recordingUrl = params.get('url');
 const audioOnly = params.get('mode') === 'audio';
+const pdfOnly = params.get('mode') === 'pdf';
+const lowSize = params.get('mode') === 'video-low';
+const highQuality = params.get('mode') === 'video-high';
 const title = (params.get('title') || 'session').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
 document.getElementById('title').textContent = title;
 const statusEl = document.getElementById('status');
 const bar = document.getElementById('bar');
 const logEl = document.getElementById('log');
+document.getElementById('copy-log')?.addEventListener('click', async (e) => {
+  try { await navigator.clipboard.writeText(logEl.textContent); e.target.textContent = 'کپی شد ✅'; }
+  catch (_) { e.target.textContent = 'کپی نشد؛ دستی انتخاب کنید'; }
+});
 const downloadBox = document.getElementById('download-box');
 const log = (m) => { logEl.textContent += m + '\n'; };
 const setStatus = (m, pct) => { statusEl.textContent = m; if (pct != null) bar.value = pct; log(m); };
@@ -75,6 +82,45 @@ function saveBlob(blob, ext) {
   a.style.cssText = 'display:inline-block;background:#16a34a;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:bold';
   downloadBox.replaceChildren(a);
   a.click();
+}
+
+function saveNamed(data, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data]));
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+async function canvasesToPdf(canvases) {
+  const pages = [];
+  for (const c of canvases) {
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    pages.push({ w: c.width, h: c.height, data: new Uint8Array(await blob.arrayBuffer()) });
+  }
+  const enc = new TextEncoder();
+  const parts = []; let offset = 0; const offsets = [];
+  const push = (x) => { const b = typeof x === 'string' ? enc.encode(x) : x; parts.push(b); offset += b.length; };
+  push('%PDF-1.4\n');
+  const n = pages.length;
+  const pageIds = pages.map((_, i) => 3 + i * 3);
+  offsets[1] = offset; push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+  offsets[2] = offset; push('2 0 obj\n<< /Type /Pages /Kids [' + pageIds.map(id => id + ' 0 R').join(' ') + '] /Count ' + n + ' >>\nendobj\n');
+  pages.forEach((p, i) => {
+    const pid = pageIds[i], cid = pid + 1, iid = pid + 2;
+    offsets[pid] = offset;
+    push(pid + ' 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + p.w + ' ' + p.h + '] /Resources << /XObject << /Im ' + iid + ' 0 R >> >> /Contents ' + cid + ' 0 R >>\nendobj\n');
+    const stream = 'q ' + p.w + ' 0 0 ' + p.h + ' 0 0 cm /Im Do Q';
+    offsets[cid] = offset;
+    push(cid + ' 0 obj\n<< /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream\nendobj\n');
+    offsets[iid] = offset;
+    push(iid + ' 0 obj\n<< /Type /XObject /Subtype /Image /Width ' + p.w + ' /Height ' + p.h + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + p.data.length + ' >>\nstream\n');
+    push(p.data); push('\nendstream\nendobj\n');
+  });
+  const xref = offset, total = 3 + n * 3;
+  push('xref\n0 ' + total + '\n0000000000 65535 f \n');
+  for (let i = 1; i < total; i++) push(String(offsets[i]).padStart(10, '0') + ' 00000 n \n');
+  push('trailer\n<< /Size ' + total + ' /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF');
+  return new Blob(parts, { type: 'application/pdf' });
 }
 
 async function createFfmpeg() {
@@ -237,21 +283,24 @@ function parseIndex(xml) {
   };
 }
 
-function buildAudioFilter(audios, videoInputCount) {
+function buildAudioFilter(audios, videoInputCount, sessionDuration) {
   if (!audios.length) return { aInputs: [], aFilter: '', hasAudioOut: false };
-  const aInputs = audios.flatMap((a, i) => ['-i', 'audio' + i + '.flv']);
+  const aInputs = audios.flatMap((a, i) => ['-copyts', '-i', 'audio' + i + '.flv']);
   if (audios.length === 1) {
     const ms = Math.round(audios[0].start * 1000);
     const idx = videoInputCount;
     const aFilter = ms > 50
-      ? `[${idx}:a]adelay=${ms}:all=1[aout]`
-      : `[${idx}:a]anull[aout]`;
+      ? `[${idx}:a]aresample=async=1:first_pts=0,adelay=${ms}:all=1[aout]`
+      : `[${idx}:a]aresample=async=1:first_pts=0[aout]`;
     return { aInputs, aFilter, hasAudioOut: true };
   }
   const delayed = audios.map((a, i) => {
     const ms = Math.round(a.start * 1000);
     const idx = videoInputCount + i;
-    return ms > 50 ? `[${idx}:a]adelay=${ms}:all=1[a${i}]` : `[${idx}:a]anull[a${i}]`;
+    let end = a.dur > 0 ? a.dur : null;
+    if (sessionDuration > 0 && a.start + (end || 0) > sessionDuration) end = Math.max(0.1, sessionDuration - a.start);
+    const trim = end ? `atrim=0:${end.toFixed(2)},asetpts=PTS-STARTPTS,` : '';
+    return `[${idx}:a]aresample=async=1:first_pts=0,${trim}${ms > 50 ? `adelay=${ms}:all=1` : 'anull'}[a${i}]`;
   });
   const mixInputs = audios.map((_, i) => `[a${i}]`).join('');
   const aFilter = delayed.join(';') + `;${mixInputs}amix=inputs=${audios.length}:duration=longest:normalize=0[aout]`;
@@ -267,12 +316,134 @@ function buildAudioFilter(audios, videoInputCount) {
     const base = u.origin + cleanPath;
 
     setStatus('خواندن فهرست جلسه…', 5);
-    const indexRes = await fetch(base + 'output/indexstream.xml', { credentials: 'include' });
-    if (!indexRes.ok) throw new Error('خطا در دریافت فهرست جلسه (کد ' + indexRes.status + ' — مطمئن شوید وارد حساب کاربری شده‌اید)');
+    let indexRes = await fetch(base + 'output/indexstream.xml', { credentials: 'include', signal: AbortSignal.timeout(60000) });
+    if (!indexRes.ok) {
+      const alt = u.origin + u.pathname.replace(/\/?$/, '/') + 'output/indexstream.xml';
+      if (alt !== base + 'output/indexstream.xml') indexRes = await fetch(alt, { credentials: 'include', signal: AbortSignal.timeout(60000) });
+    }
+    if (indexRes.status === 401 || indexRes.status === 403) throw new Error('وارد حساب دانشگاه نشده‌اید یا نشست شما تمام شده است؛ اول در پورتال وارد شوید و دوباره تلاش کنید.');
+    if (!indexRes.ok) throw new Error('خطا در دریافت فهرست جلسه (کد ' + indexRes.status + ') — آدرس: ' + base + 'output/indexstream.xml');
     const xml = await indexRes.text();
-    const { allStreams, streamMap, presId, presIds, duration, pdfUrl, ftNames, ftStartMap, ctMap, ctPresMap, ctPdfMap } = parseIndex(xml);
+    if (/^\s*<(!doctype|html)/i.test(xml.slice(0, 200))) throw new Error('وارد حساب دانشگاه نشده‌اید یا نشست شما تمام شده است؛ اول در پورتال وارد شوید و دوباره تلاش کنید.');
+    const { allStreams, streamMap, presId, presIds, pdfUrl, ftNames, ftStartMap, ctMap, ctPresMap, ctPdfMap, duration: dur0 } = parseIndex(xml);
+    let duration = dur0;
     if (!allStreams.length) throw new Error('هیچ استریمی در جلسه پیدا نشد');
     log('مدت جلسه: ' + Math.round(duration / 60) + ' دقیقه');
+
+    const safeDec = (s) => { try { return decodeURIComponent(s); } catch (_) { return s; } };
+    if (pdfOnly) {
+      const scanPdf = (text) => [...String(text).matchAll(/[^\s"'<>\[\]]+\.pdf(?:\?[^\s"'<>\[\]]*)?/gi)]
+        .map(m => m[0].replace(/&amp;/g, '&').replace(/^(downloadUrl|theUrl|url)=/i, ''));
+      let urls = [...new Set([pdfUrl, ...Object.values(ctPdfMap || {}), ...scanPdf(xml)].filter(Boolean))];
+      if (!urls.length) {
+        // لینک PDF بعضی جلسه‌ها فقط در رویدادهای FtContent است، نه در فهرست جلسه
+        setStatus('جستجوی فایل PDF در رویدادهای جلسه…', 20);
+        const ftCandidates = [...new Set([...ftNames, ...Array.from({ length: 10 }, (_, i) => 'FtContent' + (i + 1))])];
+        for (const ftName of ftCandidates) {
+          try {
+            const ft = await fetchFlv(base + 'output/' + ftName + '.flv');
+            if (!ft) continue;
+            const parsed = parseFtContent(ft);
+            if (parsed.pdfUrl && !urls.includes(parsed.pdfUrl)) urls.push(parsed.pdfUrl);
+            for (const f of scanPdf(new TextDecoder('latin1').decode(ft))) if (!urls.includes(f)) urls.push(f);
+          } catch (_) {}
+        }
+        if (urls.length) log('لینک PDF از رویدادهای جلسه پیدا شد');
+      }
+      if (!urls.length && (presIds || []).length) {
+        // PDF ممکن است به‌صورت سند ارائه شده باشد؛ فایل اصلی کنار اسلایدهای تبدیل‌شده است
+        setStatus('جستجوی فایل اصلی ارائه…', 30);
+        for (const pid of presIds) {
+          for (const probe of ['/_a7/' + pid + '/source/', '/_a7/' + pid + '/']) {
+            try {
+              const r = await fetch(new URL(probe, base), { credentials: 'include' });
+              if (!r.ok) continue;
+              const text = await r.text();
+              const found = [...text.matchAll(/[^\s"'<>]+\.pdf(?:\?[^\s"'<>]*)?/gi)].map(m => m[0].replace(/&amp;/g, '&'));
+              for (const f of found) {
+                const full = f.startsWith('/') ? f : probe + f.split('/').pop();
+                if (!urls.includes(full)) urls.push(full);
+              }
+            } catch (_) {}
+          }
+        }
+        if (urls.length) log('فایل PDF کنار اسلایدهای ارائه پیدا شد');
+      }
+      log('تشخیص PDF: presIds=' + (presIds || []).join('، ') + ' | نوع محتواها: ' + JSON.stringify(ctMap) + ' | لینک‌های پیدا شده: ' + urls.length);
+      const makeSlidePdfs = async () => {
+        // فایل اصلی روی سرور نیست؛ از اسلایدهای ارائه PDF می‌سازیم، مثل نرم‌افزار دسکتاپ
+        setStatus('ساخت PDF از اسلایدهای ارائه…', 40);
+        let made = 0;
+        const docCts = Object.entries(ctMap || {}).filter(([, t]) => t === 'document').map(([ct]) => ct);
+        const deckIds = [...new Set(docCts.map(ct => (ctPresMap || {})[ct]).filter(Boolean))];
+        const seenDecks = new Set();
+        for (const pid of (deckIds.length ? deckIds : (presIds || []).slice(0, 3))) {
+          const canvases = [];
+          for (let baseN = 0; baseN < 400; baseN += 6) {
+            const batch = await Promise.all(Array.from({ length: 6 }, async (_, k) => {
+              try {
+                const r = await fetch(u.origin + '/_a7/' + pid + '/default/data/slide' + (baseN + k) + '.swf', { credentials: 'include' });
+                if (!r.ok) return null;
+                const buf = await r.arrayBuffer();
+                if (buf.byteLength < 100) return null;
+                return await slideSwfToCanvas(buf);
+              } catch (_) { return null; }
+            }));
+            const got = batch.filter(Boolean);
+            canvases.push(...got);
+            setStatus('ساخت PDF از اسلایدهای ارائه… ' + canvases.length + ' صفحه', 40 + Math.min(50, canvases.length));
+            if (!got.length && canvases.length) break;
+            if (!got.length && baseN >= 6) break;
+          }
+          if (!canvases.length) continue;
+          const sigCtx = canvases[0].getContext('2d');
+          const px = sigCtx.getImageData(0, 0, Math.min(8, canvases[0].width), Math.min(8, canvases[0].height)).data;
+          const deckSig = canvases.length + ':' + canvases[0].width + 'x' + canvases[0].height + ':' + [...px].reduce((a, b) => a + b, 0);
+          if (seenDecks.has(deckSig)) { log('فایل ارائه تکراری رد شد'); continue; }
+          seenDecks.add(deckSig);
+          const pdfBlob = await canvasesToPdf(canvases);
+          saveNamed(await pdfBlob.arrayBuffer(), title + ' - اسلایدها' + (made ? ' ' + (made + 1) : '') + '.pdf');
+          log('PDF اسلایدها ساخته شد: ' + canvases.length + ' صفحه (' + (pdfBlob.size / 1048576).toFixed(1) + ' مگابایت)');
+          made++;
+        }
+        if (!made) throw new Error('در این جلسه فایل PDF یا اسلایدی پیدا نشد');
+        setStatus('تمام شد ✅ دانلود PDF کامل شد', 100); log('✅ دانلود PDF تمام شد'); document.title = '✅ دانلود PDF تمام شد';
+        return true;
+              return false;
+      };
+      if (!urls.length) { if (await makeSlidePdfs()) return; throw new Error('در این جلسه فایل PDF یا اسلایدی پیدا نشد'); }
+      const seenNames = new Set();
+      urls = urls.filter((x) => { const nm = (x.match(/name=([^&]+)/) || x.match(/([^/]+\.pdf)/i) || [])[1] || x; if (seenNames.has(nm)) return false; seenNames.add(nm); return true; });
+      setStatus('دانلود فایل PDF ارائه…', 40);
+      let saved = 0;
+      for (const url of urls) {
+        const cands = [];
+        const sm = url.match(/download-url=\/_a7\/([^/]+)\/source\/?&name=([^&]+)/);
+        if (sm) {
+          const raw = sm[2];
+          const dec = safeDec(raw.replace(/\+/g, ' '));
+          cands.push('/' + sm[1] + '/source/' + raw + '?download=true',
+                     '/' + sm[1] + '/source/' + encodeURIComponent(dec) + '?download=true',
+                     '/' + sm[1] + '/source/' + dec.replace(/ /g, '%20') + '?download=true');
+        }
+        cands.push(safeDec((url.match(/download-url=([^&]+)/) || [])[1] || url), url);
+        for (const cand of [...new Set(cands.filter(Boolean))]) {
+          try {
+            const r = await fetch(new URL(cand, base), { credentials: 'include' });
+            if (!r.ok) continue;
+            const buf = await r.arrayBuffer();
+            if (new TextDecoder().decode(buf.slice(0, 4)) !== '%PDF') continue;
+            saveNamed(buf, title + ' - فایل ارائه' + (saved ? ' ' + (saved + 1) : '') + '.pdf');
+            log('فایل PDF دانلود شد (' + (buf.byteLength / 1048576).toFixed(1) + ' مگابایت)');
+            saved++;
+            break;
+          } catch (_) {}
+        }
+      }
+      if (!saved) { log('PDF اصل دریافت نشد؛ ساخت PDF از اسلایدها…'); if (await makeSlidePdfs()) return; throw new Error('فایل PDF این جلسه دریافت نشد؛ اینترنت یا نشست دانشگاه را بررسی کنید'); }
+      setStatus('تمام شد ✅ دانلود PDF کامل شد (' + saved + ' فایل)', 100); log('✅ دانلود PDF تمام شد'); document.title = '✅ دانلود PDF تمام شد';
+      return;
+    }
 
     setStatus('دانلود صدای جلسه…', 15);
     const voipStreams = allStreams.filter(x => x.includes('cameraVoip'));
@@ -280,30 +451,37 @@ function buildAudioFilter(audios, videoInputCount) {
     const audioCandidates = voipStreams.length ? voipStreams : (screenStreams.length ? [] : [allStreams[0]]);
 
     const audios = [];
-    for (const st of audioCandidates) {
-      const data = await fetchFlv(base + 'output/' + st + '.flv');
-      if (data && data.length > 1000 && flvStreamTypes(data).hasAudio) {
-        audios.push({ name: st, start: streamMap[st] || 0, dur: flvDuration(data), data });
-      }
+    let audioDone = 0;
+    for (let i = 0; i < audioCandidates.length; i += 6) {
+      const batch = await Promise.all(audioCandidates.slice(i, i + 6).map(async (st) => {
+        const data = await fetchFlv(base + 'output/' + st + '.flv').catch(() => { log('یک بخش صدا دریافت نشد و رد شد: ' + st); return null; });
+        audioDone++;
+        setStatus('دانلود صدای جلسه… ' + audioDone + '/' + audioCandidates.length + ' بخش', 15 + Math.round(20 * audioDone / Math.max(1, audioCandidates.length)));
+        return (data && data.length > 1000 && flvStreamTypes(data).hasAudio)
+          ? { name: st, start: streamMap[st] || 0, dur: flvDuration(data), data } : null;
+      }));
+      audios.push(...batch.filter(Boolean));
     }
     audios.sort((a, b) => a.start - b.start);
     const keptAudios = [];
     for (const a of audios) {
       if (duration > 0 && a.start > duration + 60) continue;
-      const dup = keptAudios.some(k => Math.abs(k.start - a.start) < 2 && Math.abs(k.dur - a.dur) < 2);
+      const sig = (d) => { let h = d.length; for (let i = 0; i < 64; i++) h = (h * 31 + d[Math.floor((i + 0.5) * d.length / 64)]) >>> 0; return d.length + ':' + h; };
+      const dup = keptAudios.some(k => Math.abs(k.start - a.start) < 2 && sig(k.data) === sig(a.data));
       if (!dup) keptAudios.push(a);
     }
     if (keptAudios.length !== audios.length) log('بخش‌های صوتی تکراری/خارج از جلسه حذف شد: ' + (audios.length - keptAudios.length));
     audios.length = 0; audios.push(...keptAudios);
     log('صدا: ' + audios.length + ' بخش، ' + (audios.reduce((a, b) => a + b.data.length, 0) / 1048576).toFixed(1) + ' مگابایت');
+    const audioEnd = audios.length ? Math.max(...audios.map(a => a.start + (a.dur || 0))) : 0;
 
     if (audioOnly) {
       if (!audios.length) throw new Error('صدایی برای این جلسه پیدا نشد');
       setStatus('ساخت فایل صوتی…', 60);
       const { ffmpeg, exec } = await createFfmpeg();
       for (let i = 0; i < audios.length; i++) await ffmpeg.writeFile('audio' + i + '.flv', audios[i].data);
-      const { aInputs, aFilter } = buildAudioFilter(audios, 0);
-      await exec([...aInputs, '-filter_complex', aFilter, '-map', '[aout]', ...(duration > 0 ? ['-t', String(Math.ceil(duration))] : []), '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', 'out.m4a']);
+      const { aInputs, aFilter } = buildAudioFilter(audios, 0, duration);
+      await exec([...aInputs, '-filter_complex', aFilter, '-map', '[aout]', ...(duration > 0 ? ['-t', String(Math.ceil(duration))] : []), '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', highQuality ? '160k' : lowSize ? '64k' : '96k', '-movflags', '+faststart', 'out.m4a']);
       const out = await ffmpeg.readFile('out.m4a');
       const blob = new Blob([out], { type: 'audio/mp4' });
       saveBlob(blob, '.m4a');
@@ -329,7 +507,7 @@ function buildAudioFilter(audios, videoInputCount) {
         await ffmpeg.writeFile('screen0.flv', screens[0].data);
         for (let i = 0; i < audios.length; i++) await ffmpeg.writeFile('audio' + i + '.flv', audios[i].data);
 
-        const { aInputs, aFilter, hasAudioOut } = buildAudioFilter(audios, 1);
+        const { aInputs, aFilter, hasAudioOut } = buildAudioFilter(audios, 1, duration);
         const screenHasAudio = !hasAudioOut && flvStreamTypes(screens[0].data).hasAudio;
         const offsetArgs = screens[0].start > 0.5 ? ['-itsoffset', screens[0].start.toFixed(2)] : [];
 
@@ -338,16 +516,16 @@ function buildAudioFilter(audios, videoInputCount) {
             ...offsetArgs, '-i', 'screen0.flv', ...aInputs,
             '-filter_complex', `[0:v]scale=1280:-2,fps=10,format=yuv420p[vout];${aFilter}`,
             '-map', '[vout]', '-map', '[aout]',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-g', '50',
-            '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', 'out.mp4'
+            '-c:v', 'libx264', '-preset', 'veryfast', '-bf', '0', '-g', '250', '-sc_threshold', '0',
+            '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '96k', '-movflags', '+faststart', 'out.mp4'
           ]);
         } else {
           const args = [
             '-i', 'screen0.flv',
             '-vf', 'scale=1280:-2,fps=10,format=yuv420p',
             '-map', '0:v',
-            ...(screenHasAudio ? ['-map', '0:a', '-c:a', 'aac', '-b:a', '96k'] : ['-an']),
-            '-c:v', 'libx264', '-preset', 'veryfast', '-g', '50',
+            ...(screenHasAudio ? ['-map', '0:a', '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '96k'] : ['-an']),
+            '-c:v', 'libx264', '-preset', 'veryfast', '-bf', '0', '-g', '250', '-sc_threshold', '0',
             '-movflags', '+faststart', 'out.mp4'
           ];
           await exec(args);
@@ -402,6 +580,11 @@ function buildAudioFilter(audios, videoInputCount) {
     contentChanges.sort((a, b) => a.t - b.t);
     wbPageChanges.sort((a, b) => a.t - b.t);
     shapes.sort((a, b) => a.t - b.t);
+    const lastEventT = Math.max(0, ...slideChanges.map(c => c.t), ...contentChanges.map(c => c.t));
+    if (audioEnd > 60 && duration > audioEnd + 120 && lastEventT <= audioEnd + 120) {
+      log('مدت جلسه از ' + Math.round(duration / 60) + ' به ' + Math.round(audioEnd / 60) + ' دقیقه اصلاح شد (پایان واقعی صدا و اسلاید)');
+      duration = audioEnd;
+    }
     const effectivePdfUrl = pdfUrl || ftPdfUrl;
     log('اطلاعات اسلاید: presId=' + (presId || 'ندارد') + ' | pdfUrl=' + (effectivePdfUrl || 'ندارد'));
     log('تشخیص فایل‌های ارائه: ' + (presIds || []).join('، ') + ' | نوع محتواها: ' + JSON.stringify(ctMap) +
@@ -470,6 +653,10 @@ function buildAudioFilter(audios, videoInputCount) {
       } catch (e) { log('PDF خوانده نشد: ' + e.message); }
     }
 
+    if (Object.keys(ctPdfMap || {}).length && !window.pdfjsLib) {
+      for (let w = 0; w < 50 && !window.pdfjsLib; w++) await new Promise(r => setTimeout(r, 200));
+      if (window.pdfjsLib) window.pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('lib/pdf.worker.min.js');
+    }
     const pdfDecks = {};
     for (const [ct, url] of Object.entries(ctPdfMap || {})) {
       if (url === effectivePdfUrl) { pdfDecks[ct] = slides; continue; }
@@ -505,11 +692,11 @@ function buildAudioFilter(audios, videoInputCount) {
     }
 
     const deckSlides = {};
-    if (presId && !slides.length) {
+    if (presId || Object.keys(ctPresMap || {}).length) {
      for (const deckId of [...new Set([presId, ...Object.values(ctPresMap || {})])]) {
       const deck = [];
       const slidesRef = slides;
-      const pushSlide = (c) => { deck.push(c); if (deckId === presId) slidesRef.push(c); };
+      const pushSlide = (c) => { deck.push(c); if (deckId === presId && slideSource === 'none') slidesRef.push(c); };
       let started = false;
       let missingRun = 0;
       let invalidRun = 0;
@@ -605,10 +792,10 @@ function buildAudioFilter(audios, videoInputCount) {
         segs[segs.length - 1].dur += dur;
         continue;
       }
-      let idx = slideChanges[0].index;
-      for (const c of slideChanges) if (c.t <= t + 0.001) idx = c.index;
       let ct = null, wbPage = 0;
       for (const c of contentChanges) if (c.t <= t + 0.001) ct = c.ctID;
+      let idx = slideChanges[0].index;
+      for (const c of slideChanges) if (c.t <= t + 0.001 && (ct == null || c.ctID == null || c.ctID === ct)) idx = c.index;
       for (const c of wbPageChanges) if (c.t <= t + 0.001) wbPage = c.page;
       const scr = screens.find(s => t >= s.start - 0.5 && t < s.start + s.dur);
       const isScreen = !!scr && !(ctMap && (ctMap[ct] === 'wb' || ctMap[ct] === 'document'));
@@ -682,16 +869,16 @@ function buildAudioFilter(audios, videoInputCount) {
     for (let i = 0; i < audios.length; i++) await ffmpeg.writeFile('audio' + i + '.flv', audios[i].data);
 
     setStatus('ساخت MP4… (ممکن است چند دقیقه طول بکشد)', 65);
-    const { aInputs, aFilter, hasAudioOut } = buildAudioFilter(audios, 1);
-    const filterComplex = '[0:v]scale=1280:-2,fps=2,format=yuv420p[vout]' + (hasAudioOut ? ';' + aFilter : '');
+    const { aInputs, aFilter, hasAudioOut } = buildAudioFilter(audios, 1, duration);
+    const filterComplex = '[0:v]scale=' + (lowSize ? '854' : '1280') + ':-2,format=yuv420p[vout]' + (hasAudioOut ? ';' + aFilter : '');
     const args = [
       '-f', 'concat', '-safe', '0', '-i', 'list.txt',
       ...aInputs,
       '-filter_complex', filterComplex,
       '-map', '[vout]',
-      ...(hasAudioOut ? ['-map', '[aout]', '-c:a', 'aac', '-b:a', '96k'] : ['-an']),
-      '-c:v', 'libx264', '-preset', 'veryfast',
-      '-g', '10', '-keyint_min', '10', '-video_track_timescale', '1000',
+      ...(hasAudioOut ? ['-map', '[aout]', '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '96k'] : ['-an']),
+      '-vsync', 'vfr', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', lowSize ? '32' : highQuality ? '18' : '23', '-bf', '0', '-g', '1000', '-sc_threshold', '0',
+      '-force_key_frames', 'expr:gte(t,n_forced*10)', '-video_track_timescale', '1000',
       ...(duration > 0 ? ['-t', String(Math.ceil(duration))] : []),
       '-movflags', '+faststart', 'out.mp4'
     ];
@@ -763,7 +950,7 @@ function parseFtContent(buf) {
       if (ev === 'setWBSo') for (const c of changes) if (c.name === 'currentPage' && typeof c.newValue === 'number') wbPageChanges.push({ t: ts / 1000, page: c.newValue });
       if (typeof ev === 'string' && ev !== 'setPdfContentSo' && ev !== 'setPptLoaderSo' && !ev.startsWith('set_WB_So_')) {
         for (const c of changes) {
-          if (['slideIndex', 'currentSlideIndex', 'pageIndex', 'currentPageIndex'].includes(c.name) && typeof c.newValue === 'number') {
+          if (['slideIndex', 'currentSlideIndex', 'pageIndex', 'currentPageIndex', 'anyChangeSlideIndex'].includes(c.name) && typeof c.newValue === 'number') {
             slideChanges.push({ t: ts / 1000, index: c.newValue, ctID: curCt });
           } else if (typeof c.newValue === 'string') {
             const m = c.newValue.match(/tPgNum-(\d+)/);
